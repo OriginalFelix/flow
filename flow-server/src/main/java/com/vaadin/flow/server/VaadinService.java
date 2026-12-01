@@ -52,7 +52,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 import org.slf4j.Logger;
@@ -62,6 +61,7 @@ import tools.jackson.databind.node.ObjectNode;
 
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.UIDetachedException;
+import com.vaadin.flow.component.internal.UIInternals;
 import com.vaadin.flow.di.DefaultInstantiator;
 import com.vaadin.flow.di.Instantiator;
 import com.vaadin.flow.di.InstantiatorFactory;
@@ -73,6 +73,7 @@ import com.vaadin.flow.i18n.TranslationFileRequestHandler;
 import com.vaadin.flow.internal.CurrentInstance;
 import com.vaadin.flow.internal.JacksonUtils;
 import com.vaadin.flow.internal.LocaleUtil;
+import com.vaadin.flow.internal.SessionLockScope;
 import com.vaadin.flow.router.Router;
 import com.vaadin.flow.router.internal.AbstractNavigationStateRenderer;
 import com.vaadin.flow.router.internal.RouteUtil;
@@ -370,11 +371,11 @@ public abstract class VaadinService implements Serializable {
 
             dependencyFilters = Collections.unmodifiableCollection(instantiator
                     .getDependencyFilters(event.getAddedDependencyFilters())
-                    .collect(Collectors.toList()));
+                    .toList());
             indexHtmlRequestListeners = instantiator
                     .getIndexHtmlRequestListeners(
                             event.getAddedIndexHtmlRequestListeners())
-                    .collect(Collectors.toList());
+                    .toList();
         });
 
         if (this.executor == null) {
@@ -549,7 +550,7 @@ public abstract class VaadinService implements Serializable {
                 }
 
                 return task -> {
-                    if (UI.getCurrent() == owner) {
+                    if (owner.getInternals().isCurrentAndLocked()) {
                         task.run();
                     } else {
                         try {
@@ -584,11 +585,20 @@ public abstract class VaadinService implements Serializable {
 
         Transaction.setTransactionFallback(() -> {
             VaadinSession session = VaadinSession.getCurrent();
-            if (session == null || session.getLockInstance() == null
-                    || !session.hasLock()) {
+            if (session == null || session.getLockInstance() == null) {
                 return null;
             }
-            return session.getOrCreateSessionScopedTransaction();
+            if (session.hasLock()) {
+                return session.getOrCreateSessionScopedTransaction();
+            }
+            if (session.isUILockingEnabled()) {
+                UI ui = UI.getCurrent();
+                if (ui != null && ui.getInternals().getSession() == session
+                        && ui.getInternals().hasUILock()) {
+                    return ui.getInternals().getOrCreateUIScopedTransaction();
+                }
+            }
+            return null;
         });
 
         addServiceDestroyListener(event -> {
@@ -654,6 +664,7 @@ public abstract class VaadinService implements Serializable {
      * @throws ServiceException
      *             if a problem occurs when creating the request handlers
      * @see SessionlessRequestHandler
+     * @since 25.4
      */
     protected List<SessionlessRequestHandler> createSessionlessRequestHandlers()
             throws ServiceException {
@@ -1178,7 +1189,7 @@ public abstract class VaadinService implements Serializable {
             for (final UI ui : uis) {
                 try {
                     ui.getInternals().terminateActiveTransfers();
-                    ui.accessSynchronously(() -> {
+                    accessUIWithoutWaiting(session, ui, true, () -> {
                         /*
                          * close() called here for consistency so that it is
                          * always called before a UI is removed. UI.isClosing()
@@ -1486,13 +1497,9 @@ public abstract class VaadinService implements Serializable {
         // Initial WebBrowser data comes from the request
         session.setBrowser(new WebBrowser(request));
 
-        SessionLockCheckStrategy sessionLockCheckStrategy = getDeploymentConfiguration()
-                .isProductionMode()
-                        ? getDeploymentConfiguration()
-                                .getSessionLockCheckStrategy()
-                        : SessionLockCheckStrategy.THROW;
-        assert sessionLockCheckStrategy != null;
-        session.applyLockStrategy(sessionLockCheckStrategy);
+        applySessionLockCheckStrategy(session);
+        session.applyUILocking(
+                getDeploymentConfiguration().isUILockingEnabled());
 
         // Initial locale comes from the request
         if (getInstantiator().getI18NProvider() != null) {
@@ -1502,6 +1509,38 @@ public abstract class VaadinService implements Serializable {
         onVaadinSessionStarted(request, session);
 
         return session;
+    }
+
+    /**
+     * Sets the strategy that the given session uses to check that it is locked
+     * when its state is accessed.
+     * <p>
+     * In development mode, the session always uses
+     * {@link SessionLockCheckStrategy#THROW}, so that accessing a session or UI
+     * without holding its lock fails right away. In production mode, it uses
+     * the strategy configured with
+     * {@link InitParameters#SERVLET_PARAMETER_SESSION_LOCK_CHECK_STRATEGY}.
+     * <p>
+     * The framework calls this for every session it creates while handling a
+     * request. Call it for a session created with
+     * {@link #createVaadinSession(VaadinRequest)} outside that flow, for
+     * example in a test framework, so that the session checks its lock the same
+     * way. A session that this method was not called for uses
+     * {@link SessionLockCheckStrategy#ASSERT}.
+     *
+     * @param session
+     *            the session to set the lock check strategy for, not
+     *            {@code null}
+     * @see VaadinSession#checkHasLock()
+     * @since 25.4
+     */
+    protected void applySessionLockCheckStrategy(VaadinSession session) {
+        SessionLockCheckStrategy sessionLockCheckStrategy = getDeploymentConfiguration()
+                .isProductionMode()
+                        ? getDeploymentConfiguration()
+                                .getSessionLockCheckStrategy()
+                        : SessionLockCheckStrategy.THROW;
+        session.applyLockStrategy(sessionLockCheckStrategy);
     }
 
     private void setLocale(VaadinRequest request, VaadinSession session) {
@@ -1720,6 +1759,11 @@ public abstract class VaadinService implements Serializable {
      * related to any particular UI or have the UI information encoded in a
      * non-standard way. The returned UI is also set as the current UI (
      * {@link UI#setCurrent(UI)}).
+     * <p>
+     * The caller must hold the session lock, and must restore the current
+     * instances it had before locking right after it unlocks the session, so
+     * that no code runs with the UI as current without holding its session
+     * lock.
      *
      * @param request
      *            the request for which a UI is desired
@@ -1738,6 +1782,39 @@ public abstract class VaadinService implements Serializable {
             ui = session.getUIById(uiId);
         }
 
+        UI.setCurrent(ui);
+        return ui;
+    }
+
+    /**
+     * Finds the UI that belongs to the request in the given session and sets it
+     * as the current UI.
+     * <p>
+     * With {@link VaadinSession#isUILockingEnabled() UI locking}, no lock is
+     * required and the UI is looked up directly in the given session.
+     * Otherwise, this delegates to {@link #findUI(VaadinRequest)}, which
+     * requires the session lock.
+     *
+     * @param session
+     *            the session the request belongs to, may be {@code null}
+     * @param request
+     *            the request to find a UI for
+     * @return the UI, or {@code null} if not found
+     */
+    public UI findUI(VaadinSession session, VaadinRequest request) {
+        if (session == null || !session.isUILockingEnabled()) {
+            return findUI(request);
+        }
+        String uiIdString = request
+                .getParameter(ApplicationConstants.UI_ID_PARAMETER);
+        UI ui = null;
+        if (uiIdString != null) {
+            try {
+                ui = session.findUIWithoutLock(Integer.parseInt(uiIdString));
+            } catch (NumberFormatException e) {
+                getLogger().debug("Invalid UI id {}", uiIdString);
+            }
+        }
         UI.setCurrent(ui);
         return ui;
     }
@@ -1906,11 +1983,52 @@ public abstract class VaadinService implements Serializable {
                             ui.getUIId());
                     continue;
                 }
-                ui.accessSynchronously(() -> {
+                accessUIWithoutWaiting(session, ui, false, () -> {
                     getLogger().debug("Removing closed UI {}", ui.getUIId());
                     session.removeUI(ui);
                 });
             }
+        }
+    }
+
+    /**
+     * Runs a task that accesses the given UI from a thread that may hold the
+     * session lock. With UI locking, the UI lock is never waited for, since
+     * threads holding a UI lock may wait for the session lock: if the UI is
+     * locked by another thread, the task is either enqueued with
+     * {@link UI#access(Command)} or skipped.
+     *
+     * @param session
+     *            the session of the UI
+     * @param ui
+     *            the UI to access
+     * @param deferIfBusy
+     *            {@code true} to enqueue the task if the UI is locked by
+     *            another thread, {@code false} to skip it
+     * @param task
+     *            the task to run
+     */
+    private void accessUIWithoutWaiting(VaadinSession session, UI ui,
+            boolean deferIfBusy, Command task) {
+        if (!session.isUILockingEnabled()) {
+            ui.accessSynchronously(task);
+            return;
+        }
+        UIInternals internals = ui.getInternals();
+        if (!internals.tryLockUI()) {
+            if (deferIfBusy) {
+                ui.access(task);
+            } else {
+                getLogger().debug(
+                        "Skipping cleanup of UI {} which is locked by another thread",
+                        ui.getUIId());
+            }
+            return;
+        }
+        try {
+            ui.accessSynchronously(task);
+        } finally {
+            internals.unlockUI();
         }
     }
 
@@ -1922,7 +2040,7 @@ public abstract class VaadinService implements Serializable {
         final String sessionId = session.getSession().getId();
         for (final UI ui : session.getUIs()) {
             if (!isUIActive(ui) && !ui.isClosing()) {
-                ui.accessSynchronously(() -> {
+                accessUIWithoutWaiting(session, ui, false, () -> {
                     getLogger().debug("Closing inactive UI #{} in session {}",
                             ui.getUIId(), sessionId);
                     ui.close();
@@ -2000,6 +2118,11 @@ public abstract class VaadinService implements Serializable {
              * for now. A possible kill decision will be made at a later time
              * when the session access has ended.
              */
+            return true;
+        }
+        ReentrantLock uiLock = ui.getInternals().getUILock();
+        if (uiLock.isLocked() || uiLock.hasQueuedThreads()) {
+            // The UI is being accessed, see above
             return true;
         }
 
@@ -2163,6 +2286,7 @@ public abstract class VaadinService implements Serializable {
      * @return a collection of sessionless request handlers in the order they
      *         are invoked
      * @see #createSessionlessRequestHandlers()
+     * @since 25.4
      */
     public Iterable<SessionlessRequestHandler> getSessionlessRequestHandlers() {
         return sessionlessRequestHandlers;
@@ -2266,21 +2390,29 @@ public abstract class VaadinService implements Serializable {
 
         } catch (final SessionExpiredException e) {
             handleSessionExpired(request, response);
+        } catch (final FailedUIRequestException e) {
+            recordRequestFailure(request, e.getCause());
+            handleExceptionDuringRequest(request, response, vaadinSession,
+                    e.getCause(), e.getUI());
         } catch (final Exception e) {
             recordRequestFailure(request, e);
-            handleExceptionDuringRequest(request, response, vaadinSession, e);
+            handleExceptionDuringRequest(request, response, vaadinSession, e,
+                    null);
         } finally {
             requestEnd(request, response, vaadinSession);
         }
     }
 
+    /*
+     * The failed UI is the UI that was current when the request handler failed.
+     * It is made current again while the error is handled, as the handler
+     * restored the current instances when it unlocked the session.
+     */
     private void handleExceptionDuringRequest(VaadinRequest request,
-            VaadinResponse response, VaadinSession vaadinSession, Exception t)
-            throws ServiceException {
-        if (vaadinSession != null) {
-            vaadinSession.lock();
-        }
-        try {
+            VaadinResponse response, VaadinSession vaadinSession, Exception t,
+            UI failedUI) throws ServiceException {
+        try (SessionLockScope lock = lockForErrorHandling(vaadinSession,
+                failedUI)) {
             try {
                 vaadinRequestInterceptors
                         .forEach(requestInterceptor -> requestInterceptor
@@ -2319,12 +2451,18 @@ public abstract class VaadinService implements Serializable {
                 // Re-throw other exceptions
                 throw new ServiceException(t);
             }
-        } finally {
-            if (vaadinSession != null) {
-                vaadinSession.unlock();
-            }
         }
 
+    }
+
+    private static SessionLockScope lockForErrorHandling(VaadinSession session,
+            UI failedUI) {
+        if (session == null) {
+            return null;
+        }
+        // With UI locking, the failed UI is locked instead of the session
+        return failedUI == null ? SessionLockScope.lock(session)
+                : SessionLockScope.lockForUI(session, failedUI);
     }
 
     /**
@@ -2748,6 +2886,13 @@ public abstract class VaadinService implements Serializable {
      *            the vaadin session to purge the queue for
      */
     public void runPendingAccessTasks(VaadinSession session) {
+        if (session.isUILockingEnabled() && !session.hasLock()) {
+            /*
+             * Only holding a UI lock: session tasks must not run without the
+             * session lock. They run when the session lock is released.
+             */
+            return;
+        }
         session.checkHasLock();
 
         if (session.getPendingAccessQueue().isEmpty()) {

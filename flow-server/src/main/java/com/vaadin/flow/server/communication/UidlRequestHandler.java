@@ -17,7 +17,6 @@ package com.vaadin.flow.server.communication;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.Serializable;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.util.Arrays;
@@ -45,6 +44,7 @@ import com.vaadin.flow.internal.JsonDecodingException;
 import com.vaadin.flow.js.JsCall;
 import com.vaadin.flow.js.JsDefinition;
 import com.vaadin.flow.js.JsExpression;
+import com.vaadin.flow.js.JsInvokers;
 import com.vaadin.flow.server.HandlerHelper;
 import com.vaadin.flow.server.HandlerHelper.RequestType;
 import com.vaadin.flow.server.HttpStatusCode;
@@ -140,11 +140,18 @@ public class UidlRequestHandler extends SynchronizedRequestHandler
     }
 
     @Override
+    protected boolean canHandleWithUILock() {
+        return true;
+    }
+
+    @Override
     public Optional<ResponseWriter> synchronizedHandleRequest(
             VaadinSession session, VaadinRequest request,
             VaadinResponse response, String requestBody)
             throws IOException, UnsupportedOperationException {
-        UI uI = session.getService().findUI(request);
+        UI uI = session.isUILockingEnabled()
+                ? session.getService().findUI(session, request)
+                : session.getService().findUI(request);
         if (uI == null) {
             // This should not happen but it will if the UI has been closed. We
             // really don't want to see it in the server logs though
@@ -405,7 +412,7 @@ public class UidlRequestHandler extends SynchronizedRequestHandler
      * @since 25.4
      */
     @JsDefinition
-    public interface MprPushStateJs extends Serializable {
+    public interface MprPushStateJs extends JsInvokers {
 
         /**
          * Pushes the given location, which the v7 UIDL gave in full.

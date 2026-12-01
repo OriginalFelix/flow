@@ -29,8 +29,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -65,6 +70,7 @@ import com.vaadin.flow.component.webshare.WebShareSupport;
 import com.vaadin.flow.di.Instantiator;
 import com.vaadin.flow.dom.Element;
 import com.vaadin.flow.dom.ElementUtil;
+import com.vaadin.flow.dom.JsFunction;
 import com.vaadin.flow.dom.impl.BasicElementStateProvider;
 import com.vaadin.flow.function.DeploymentConfiguration;
 import com.vaadin.flow.internal.ActiveStyleSheetTracker;
@@ -72,6 +78,7 @@ import com.vaadin.flow.internal.AnnotationReader;
 import com.vaadin.flow.internal.BundleUtils;
 import com.vaadin.flow.internal.CompressUtil;
 import com.vaadin.flow.internal.ConstantPool;
+import com.vaadin.flow.internal.CurrentInstance;
 import com.vaadin.flow.internal.JacksonCodec;
 import com.vaadin.flow.internal.StateNode;
 import com.vaadin.flow.internal.StateTree;
@@ -84,6 +91,8 @@ import com.vaadin.flow.internal.streams.ActiveTransfer;
 import com.vaadin.flow.js.JsCall;
 import com.vaadin.flow.js.JsDefinition;
 import com.vaadin.flow.js.JsExpression;
+import com.vaadin.flow.js.JsInvokers;
+import com.vaadin.flow.js.JsSnippets;
 import com.vaadin.flow.router.AfterNavigationListener;
 import com.vaadin.flow.router.BeforeEnterListener;
 import com.vaadin.flow.router.BeforeLeaveEvent.ContinueNavigationAction;
@@ -100,13 +109,16 @@ import com.vaadin.flow.router.internal.AfterNavigationHandler;
 import com.vaadin.flow.router.internal.BeforeEnterHandler;
 import com.vaadin.flow.router.internal.BeforeLeaveHandler;
 import com.vaadin.flow.server.FrontendDependencyUrlResolver;
+import com.vaadin.flow.server.FutureAccess;
 import com.vaadin.flow.server.VaadinService;
 import com.vaadin.flow.server.VaadinSession;
 import com.vaadin.flow.server.communication.PushConnection;
 import com.vaadin.flow.shared.Registration;
 import com.vaadin.flow.shared.communication.PushMode;
+import com.vaadin.flow.shared.ui.Dependency;
 import com.vaadin.flow.shared.ui.LoadMode;
 import com.vaadin.flow.signals.Signal;
+import com.vaadin.flow.signals.impl.Transaction;
 import com.vaadin.flow.signals.local.ValueSignal;
 
 /**
@@ -120,6 +132,12 @@ import com.vaadin.flow.signals.local.ValueSignal;
  * @since 1.0
  */
 public class UIInternals implements Serializable {
+
+    private static final ChunkJs CHUNK_JS = JsSnippets.of(ChunkJs.class);
+
+    // One entry per chunk id, which is per component class name in development
+    // mode.
+    private static final Map<String, Dependency> chunkDependencies = new ConcurrentHashMap<>();
 
     private static final Pattern APP_ID_REPLACE_PATTERN = Pattern
             .compile("-\\d+$");
@@ -148,24 +166,32 @@ public class UIInternals implements Serializable {
          * @since 25.0
          */
         public JavaScriptInvocation(String expression, Object... parameters) {
-            this((JsCall) null, expression, parameters);
+            this(expression, parameters, (JsCall) null);
         }
 
         /**
          * Creates a new invocation for the given call, whose expression and
-         * parameters the caller has already resolved.
+         * parameters the caller has already resolved. Use
+         * {@link #JavaScriptInvocation(String, Object...)} for plain
+         * JavaScript.
          *
          * @param jsCall
-         *            the call that this invocation performs, or
-         *            <code>null</code> if the invocation is plain JavaScript
+         *            the call that this invocation performs, not
+         *            <code>null</code>
          * @param expression
          *            the expression to invoke
          * @param parameters
          *            a list of parameters to use when invoking the script
          * @since 25.4
          */
-        public JavaScriptInvocation(@Nullable JsCall jsCall, String expression,
+        public JavaScriptInvocation(JsCall jsCall, String expression,
                 Object... parameters) {
+            this(expression, parameters,
+                    Objects.requireNonNull(jsCall, "jsCall"));
+        }
+
+        private JavaScriptInvocation(String expression, Object[] parameters,
+                @Nullable JsCall jsCall) {
             /*
              * To ensure attached elements are actually attached, the parameters
              * won't be serialized until the phase the UIDL message is created.
@@ -300,6 +326,24 @@ public class UIInternals implements Serializable {
      * The Vaadin session to which the related UI belongs.
      */
     private volatile VaadinSession session;
+
+    /**
+     * Protects the state of the related UI when the session uses UI locking,
+     * see {@link VaadinSession#isUILockingEnabled()}. Deserialized unlocked.
+     */
+    private final ReentrantLock uiLock = new ReentrantLock();
+
+    /*
+     * Tasks enqueued with UI.access() when the session uses UI locking. Pending
+     * tasks can't be serialized, the queue is recreated lazily.
+     */
+    private transient volatile Queue<FutureAccess> pendingAccessQueue;
+
+    /*
+     * Repeatable-read transaction for shared signals while the UI lock is held,
+     * the UI locking counterpart of the session-scoped transaction.
+     */
+    private transient Transaction uiScopedTransaction;
 
     private final DependencyList dependencyList = new DependencyList();
 
@@ -570,7 +614,7 @@ public class UIInternals implements Serializable {
      */
     // Package private: only used through PendingJavaScriptInvocationUtil
     int addUndeliveredJsInvocations(int delta) {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         // Only an invocation that this instance counted uncounts itself, so
         // the count is not expected to go negative. Clamped rather than
         // asserted since a slip in the bookkeeping behind a warning is not
@@ -590,7 +634,7 @@ public class UIInternals implements Serializable {
      */
     // Package private: only used through PendingJavaScriptInvocationUtil
     boolean markUndeliveredJsInvocationsWarningLogged() {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         if (undeliveredJsInvocationsWarningLogged) {
             return false;
         }
@@ -643,6 +687,221 @@ public class UIInternals implements Serializable {
         } else {
             return session + " for " + session.getService().getServiceName();
         }
+    }
+
+    /**
+     * Checks whether the current thread holds the lock of the related UI. The
+     * UI lock is only used when the session uses UI locking, see
+     * {@link VaadinSession#isUILockingEnabled()}.
+     * <p>
+     * This method is meant for framework internal use.
+     *
+     * @return {@code true} if the current thread holds the UI lock
+     */
+    public boolean hasUILock() {
+        return uiLock.isHeldByCurrentThread();
+    }
+
+    /**
+     * Checks whether the current thread may access the state of the related UI:
+     * it holds the UI lock with UI locking, or the session lock otherwise.
+     * Returns {@code false} if the UI is not attached to a session.
+     *
+     * @return {@code true} if the UI state may be accessed
+     */
+    public boolean hasAccess() {
+        VaadinSession currentSession = session;
+        if (currentSession == null) {
+            return false;
+        }
+        return currentSession.isUILockingEnabled() ? hasUILock()
+                : currentSession.hasLock();
+    }
+
+    /**
+     * Gets the lock protecting the related UI when the session uses UI locking.
+     * Use {@link #lockUI()} and {@link #unlockUI()} instead of locking it
+     * directly, so that pending tasks are run and changes pushed on release.
+     * <p>
+     * This method is meant for framework internal use.
+     *
+     * @return the UI lock, not {@code null}
+     */
+    public ReentrantLock getUILock() {
+        return uiLock;
+    }
+
+    /**
+     * Acquires the UI lock, blocking until it is available.
+     * <p>
+     * Must not be called while holding the session lock or the lock of another
+     * UI, since threads holding a UI lock may wait for the session lock. Use
+     * {@link #tryLockUI()} in that case.
+     * <p>
+     * This method is meant for framework internal use.
+     */
+    public void lockUI() {
+        uiLock.lock();
+    }
+
+    /**
+     * Acquires the UI lock if it is free or already held by the current thread,
+     * without waiting.
+     * <p>
+     * This method is meant for framework internal use.
+     *
+     * @return {@code true} if the lock was acquired and must be released with
+     *         {@link #unlockUI()}
+     */
+    public boolean tryLockUI() {
+        return uiLock.tryLock();
+    }
+
+    /**
+     * Releases the UI lock. When the lock is ultimately released, tasks
+     * enqueued with {@link UI#access(com.vaadin.flow.server.Command)} are run
+     * and pending changes are pushed if push mode is {@link PushMode#AUTOMATIC
+     * automatic}.
+     * <p>
+     * This method is meant for framework internal use.
+     */
+    public void unlockUI() {
+        boolean ultimateRelease = false;
+        try {
+            if (uiLock.getHoldCount() == 1) {
+                ultimateRelease = true;
+                runPendingAccessTasks();
+                pushIfAutomatic();
+                uiScopedTransaction = null;
+            }
+        } finally {
+            uiLock.unlock();
+        }
+        /*
+         * A task may be enqueued after the queue was purged but before the lock
+         * was released, see VaadinSession.unlock().
+         */
+        if (ultimateRelease && !getPendingAccessQueue().isEmpty()) {
+            ensureAccessQueuePurged();
+        }
+    }
+
+    private void pushIfAutomatic() {
+        if (session == null || ui.getPushConfiguration()
+                .getPushMode() != PushMode.AUTOMATIC) {
+            return;
+        }
+        Map<Class<?>, CurrentInstance> oldCurrent = CurrentInstance
+                .setCurrent(ui);
+        try {
+            ui.push();
+        } finally {
+            CurrentInstance.restoreInstances(oldCurrent);
+        }
+    }
+
+    /**
+     * Gets the queue of tasks enqueued with
+     * {@link UI#access(com.vaadin.flow.server.Command)} when the session uses
+     * UI locking. It is safe to access the queue without holding any lock.
+     * <p>
+     * This method is meant for framework internal use.
+     *
+     * @return the queue of pending access tasks, not {@code null}
+     */
+    public Queue<FutureAccess> getPendingAccessQueue() {
+        Queue<FutureAccess> queue = pendingAccessQueue;
+        if (queue == null) {
+            synchronized (uiLock) {
+                queue = pendingAccessQueue;
+                if (queue == null) {
+                    queue = new ConcurrentLinkedQueue<>();
+                    pendingAccessQueue = queue;
+                }
+            }
+        }
+        return queue;
+    }
+
+    /**
+     * Runs the pending access tasks if the UI lock is free, or leaves them to
+     * the thread holding the lock, which runs them before releasing it.
+     * <p>
+     * This method is meant for framework internal use.
+     */
+    public void ensureAccessQueuePurged() {
+        try {
+            // tryLock() would be shorter, but it does not guarantee fairness
+            if (uiLock.tryLock(0, TimeUnit.SECONDS)) {
+                // unlockUI triggers runPendingAccessTasks
+                unlockUI();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Runs the tasks enqueued with
+     * {@link UI#access(com.vaadin.flow.server.Command)} when the session uses
+     * UI locking. Does nothing if the current thread does not hold the UI lock,
+     * since the tasks are then run when the lock is released.
+     * <p>
+     * This method is meant for framework internal use.
+     */
+    public void runPendingAccessTasks() {
+        if (!hasUILock()) {
+            // Run by the thread holding the UI lock when releasing it
+            return;
+        }
+        Queue<FutureAccess> queue = getPendingAccessQueue();
+        if (queue.isEmpty()) {
+            return;
+        }
+        // Dump all current instances, not only the ones dumped by setCurrent
+        Map<Class<?>, CurrentInstance> oldInstances = CurrentInstance
+                .getInstances();
+        try {
+            FutureAccess pendingAccess;
+            while ((pendingAccess = queue.poll()) != null) {
+                if (!pendingAccess.isCancelled()) {
+                    CurrentInstance.clearAll();
+                    VaadinSession currentSession = session;
+                    if (currentSession != null) {
+                        CurrentInstance.setCurrent(currentSession);
+                    }
+                    // Fresh reads from shared signals for each task
+                    uiScopedTransaction = null;
+                    pendingAccess.run();
+                    try {
+                        pendingAccess.get();
+                    } catch (CancellationException ignored) { // NOSONAR
+                        // Canceled tasks are not reported to the error handler
+                    } catch (Exception exception) {
+                        pendingAccess.handleError(exception);
+                    }
+                }
+            }
+        } finally {
+            CurrentInstance.clearAll();
+            CurrentInstance.restoreInstances(oldInstances);
+        }
+    }
+
+    /**
+     * Gets the transaction used for shared signal operations while the UI lock
+     * is held, creating it lazily. The UI lock must be held.
+     * <p>
+     * This method is meant for framework internal use.
+     *
+     * @return the UI-scoped transaction, not {@code null}
+     */
+    public Transaction getOrCreateUIScopedTransaction() {
+        assert hasUILock();
+        if (uiScopedTransaction == null) {
+            uiScopedTransaction = Transaction.createWriteThrough();
+        }
+        return uiScopedTransaction;
     }
 
     /**
@@ -773,7 +1032,7 @@ public class UIInternals implements Serializable {
     }
 
     private <E> Registration addListener(Class<E> handler, E listener) {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         List<E> list = (List<E>) listeners.computeIfAbsent(handler,
                 key -> new ArrayList<>());
         list.add(listener);
@@ -828,7 +1087,7 @@ public class UIInternals implements Serializable {
      */
     public void addJavaScriptInvocation(
             PendingJavaScriptInvocation invocation) {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         pendingJsInvocations.add(invocation);
         pendingJsInvocationOwners.add(invocation.getOwner());
         // Counts an invocation that is queued directly, such as one from
@@ -902,7 +1161,7 @@ public class UIInternals implements Serializable {
      * @since 25.2
      */
     public int nextJsInitializerId() {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         return nextJsInitializerId++;
     }
 
@@ -914,7 +1173,7 @@ public class UIInternals implements Serializable {
      * @return a list of pending JavaScript invocations
      */
     public List<PendingJavaScriptInvocation> dumpPendingJavaScriptInvocations() {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         pendingTitleUpdateCanceler = null;
         lastUpdateSentTimestamp = Instant.now();
 
@@ -988,7 +1247,7 @@ public class UIInternals implements Serializable {
      */
     private void checkInvocationQueueLock() {
         if (session != null) {
-            session.checkHasLock();
+            session.checkHasUIAccess(ui);
         }
     }
 
@@ -1001,7 +1260,7 @@ public class UIInternals implements Serializable {
      */
     // Non-private for testing purposes
     Stream<PendingJavaScriptInvocation> getPendingJavaScriptInvocations() {
-        session.checkHasLock();
+        session.checkHasUIAccess(ui);
         return pendingJsInvocations.stream()
                 .filter(invocation -> !invocation.isCanceled());
     }
@@ -1344,6 +1603,20 @@ public class UIInternals implements Serializable {
         return session;
     }
 
+    /**
+     * Checks whether the current thread may use the related UI directly: the UI
+     * is the current UI and the current thread holds the lock of its session.
+     * <p>
+     * The current UI alone is not enough, as code that sets the current UI
+     * without locking the session would otherwise use the UI without the lock.
+     *
+     * @return {@code true} if the related UI is the current UI and its session
+     *         is locked by the current thread, {@code false} otherwise
+     */
+    public boolean isCurrentAndLocked() {
+        return UI.getCurrent() == ui && session != null && session.hasLock();
+    }
+
     private static Logger getLogger() {
         return LoggerFactory.getLogger(UIInternals.class.getName());
     }
@@ -1457,8 +1730,11 @@ public class UIInternals implements Serializable {
         } else {
             chunkIds.add(BundleUtils.getChunkId(componentClass));
         }
-        chunkIds.forEach(chunkId -> ui.getPage().addDynamicImport(
-                "return window.Vaadin.Flow.loadOnDemand('" + chunkId + "');"));
+        // What Page.addDynamicImport(JsFunction) adds, created once per chunk
+        // rather than every time a response attaches a component of it
+        chunkIds.forEach(chunkId -> dependencyList
+                .add(chunkDependencies.computeIfAbsent(chunkId,
+                        id -> new Dependency(CHUNK_JS.loadChunk(id)))));
     }
 
     private static void collectProductionChunkIds(
@@ -1483,7 +1759,12 @@ public class UIInternals implements Serializable {
         // the imports of a @Uses target are only loaded through its own chunk
         for (Uses uses : AnnotationReader.getAnnotationsFor(componentClass,
                 Uses.class)) {
-            collectProductionChunkIds(uses.value(), chunkIds, visited);
+            // Only components have chunks of their own
+            if (Component.class.isAssignableFrom(uses.value())) {
+                collectProductionChunkIds(
+                        uses.value().asSubclass(Component.class), chunkIds,
+                        visited);
+            }
         }
     }
 
@@ -1501,11 +1782,11 @@ public class UIInternals implements Serializable {
         // absence is not a problem
         jsDeps.addAll(dependencies.getJavaScripts().stream().filter(
                 js -> !FrontendDependencyUrlResolver.isRuntimeJavaScript(js))
-                .map(JavaScript::value).collect(Collectors.toList()));
+                .map(JavaScript::value).toList());
         jsDeps.addAll(dependencies.getJsModules().stream().map(JsModule::value)
                 .filter(src -> !FrontendDependencyUrlResolver
                         .isRuntimeDependencyUrl(src))
-                .collect(Collectors.toList()));
+                .toList());
 
         if (!jsDeps.isEmpty()) {
             maybeWarnAboutDependencies(componentClass, jsDeps);
@@ -2162,7 +2443,7 @@ public class UIInternals implements Serializable {
      * without making the UI inert.
      *
      * @return {@code true} if a component with modality is defined
-     * @since 25.4
+     * @since 25.3.5
      */
     public boolean hasModalityComponent() {
         return modalityStack != null && !modalityStack.isEmpty();
@@ -2174,7 +2455,7 @@ public class UIInternals implements Serializable {
      * set first.
      *
      * @return the components with modality, never {@code null}
-     * @since 25.4
+     * @since 25.3.5
      */
     public List<Component> getModalityComponents() {
         if (!hasModalityComponent()) {
@@ -2197,7 +2478,7 @@ public class UIInternals implements Serializable {
      *
      * @return the most recently set component with modality, or {@code null} if
      *         there is none
-     * @since 25.4
+     * @since 25.3.5
      */
     public Component getActiveModalityComponent() {
         if (!hasModalityComponent()) {
@@ -2258,7 +2539,7 @@ public class UIInternals implements Serializable {
      *            the child component to change modality for
      * @param mode
      *            the modality mode, not {@code null}
-     * @since 25.4
+     * @since 25.3.5
      */
     public void setChildModal(Component child, ModalityMode mode) {
         setModality(child, Objects.requireNonNull(mode));
@@ -2451,7 +2732,7 @@ public class UIInternals implements Serializable {
      * @since 25.4
      */
     @JsDefinition
-    public interface TitleJs extends Serializable {
+    public interface TitleJs extends JsInvokers {
 
         /**
          * What setting the title does, shared by the plain call and the one
@@ -2489,5 +2770,29 @@ public class UIInternals implements Serializable {
         @JsExpression("if(window.Vaadin.Flow.navigation) { window.addEventListener('vaadin-navigated', function(event) {"
                 + SET_TITLE + "}, {once:true}); }  else { " + SET_TITLE + " }")
         PendingJavaScriptResult setTitleAfterNavigation(String title);
+    }
+
+    /**
+     * How the chunk of a component is loaded, as a JavaScript definition for
+     * {@link JsSnippets#of(Class)}, so that loading it compiles nothing in the
+     * browser.
+     * <p>
+     * For internal use only. May be renamed or removed in a future release.
+     * 
+     * @since 25.4
+     */
+    @JsDefinition
+    public interface ChunkJs extends JsSnippets {
+
+        /**
+         * Declares the function that loads a chunk, for
+         * {@link Page#addDynamicImport(JsFunction)}.
+         *
+         * @param chunkId
+         *            the id of the chunk to load
+         * @return the function, which returns the promise of the chunk
+         */
+        @JsExpression("return window.Vaadin.Flow.loadOnDemand($0);")
+        JsFunction loadChunk(String chunkId);
     }
 }

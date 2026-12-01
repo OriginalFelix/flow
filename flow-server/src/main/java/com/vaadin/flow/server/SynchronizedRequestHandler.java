@@ -23,11 +23,27 @@ import java.util.Optional;
 
 import org.slf4j.LoggerFactory;
 
+import com.vaadin.flow.component.UI;
+import com.vaadin.flow.component.internal.UIInternals;
+import com.vaadin.flow.internal.SessionLockScope;
+
 /**
  * RequestHandler which takes care of locking and unlocking of the VaadinSession
  * automatically. The session is locked before
  * {@link #synchronizedHandleRequest(VaadinSession, VaadinRequest, VaadinResponse)}
  * is called and unlocked after it has completed.
+ * <p>
+ * The current instances, such as the current {@link UI}, are restored to what
+ * they were before locking right after the session is unlocked, so the handler
+ * can set the current UI for the work it does with the lock held, and nothing
+ * that runs after the unlock sees that UI as current. If the handler or its
+ * {@link ResponseWriter} throws, the UI the handler left current is made
+ * current again while the session {@link ErrorHandler} and the
+ * {@link VaadinRequestInterceptor#handleException request interceptors} handle
+ * the exception, with the session locked. For this, an exception thrown while a
+ * UI is current leaves
+ * {@link #handleRequest(VaadinSession, VaadinRequest, VaadinResponse)} wrapped
+ * in a {@link FailedUIRequestException} that {@link VaadinService} unwraps.
  *
  * @author Vaadin Ltd
  * @since 1.0
@@ -42,7 +58,8 @@ public abstract class SynchronizedRequestHandler implements RequestHandler {
      *
      * The ResponseWriter will be executed by
      * {@link #handleRequest(VaadinSession, VaadinRequest, VaadinResponse)}
-     * without holding Vaadin session lock.
+     * without holding Vaadin session lock, and with the current instances
+     * restored to what they were before the session was locked.
      * 
      * @since 24.5.6
      */
@@ -51,6 +68,15 @@ public abstract class SynchronizedRequestHandler implements RequestHandler {
         void writeResponse() throws IOException;
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * If handling fails while a UI is current, the exception is thrown wrapped
+     * in a {@link FailedUIRequestException}, so that {@link VaadinService} can
+     * show the error for that UI. A caller that handles the exception itself
+     * can get the original exception with
+     * {@link FailedUIRequestException#getCause()}.
+     */
     @Override
     public boolean handleRequest(VaadinSession session, VaadinRequest request,
             VaadinResponse response) throws IOException {
@@ -58,34 +84,152 @@ public abstract class SynchronizedRequestHandler implements RequestHandler {
             return false;
         }
 
-        try {
-            if (isReadAndWriteOutsideSessionLock()) {
-                BufferedReader reader = request.getReader();
-                String requestBody;
-                try {
-                    requestBody = reader == null ? null
-                            : getRequestBody(reader,
-                                    getMaxRequestBodySize(request));
-                } catch (RequestBodyTooLargeException e) {
-                    return rejectOversizedRequest(response, e);
-                }
-                session.lock();
-                Optional<ResponseWriter> responseWriter = synchronizedHandleRequest(
-                        session, request, response, requestBody);
-                session.unlock();
-                if (responseWriter.isPresent()) {
-                    responseWriter.get().writeResponse();
-                }
-                return responseWriter.isPresent();
-            } else {
-                session.lock();
-                return synchronizedHandleRequest(session, request, response);
+        if (session.isUILockingEnabled() && canHandleWithUILock()) {
+            UI ui = session.getService().findUI(session, request);
+            if (ui != null) {
+                return handleRequestWithUILock(session, ui, request, response);
             }
-        } finally {
-            if (session.hasLock()) {
-                session.unlock();
+            // UI not found: let the handler respond as before
+        }
+
+        if (isReadAndWriteOutsideSessionLock()) {
+            BufferedReader reader = request.getReader();
+            String requestBody;
+            try {
+                requestBody = reader == null ? null
+                        : getRequestBody(reader,
+                                getMaxRequestBodySize(request));
+            } catch (RequestBodyTooLargeException e) {
+                return rejectOversizedRequest(response, e);
+            }
+            Optional<ResponseWriter> responseWriter;
+            UI handledUI = null;
+            try (SessionLockScope lock = SessionLockScope.lock(session)) {
+                try {
+                    responseWriter = synchronizedHandleRequest(session, request,
+                            response, requestBody);
+                } finally {
+                    handledUI = UI.getCurrent();
+                    releaseUILocks(session);
+                }
+            } catch (IOException | RuntimeException e) {
+                throw withFailedUI(e, handledUI);
+            }
+            if (responseWriter.isPresent()) {
+                try {
+                    responseWriter.get().writeResponse();
+                } catch (IOException | RuntimeException e) {
+                    throw withFailedUI(e, handledUI);
+                }
+            }
+            return responseWriter.isPresent();
+        } else {
+            UI handledUI = null;
+            try (SessionLockScope lock = SessionLockScope.lock(session)) {
+                try {
+                    return synchronizedHandleRequest(session, request,
+                            response);
+                } finally {
+                    handledUI = UI.getCurrent();
+                    releaseUILocks(session);
+                }
+            } catch (IOException | RuntimeException e) {
+                throw withFailedUI(e, handledUI);
             }
         }
+    }
+
+    /*
+     * The UI is the one that was current when the handler returned or threw, so
+     * a failure from unlocking the session is wrapped with it too. The current
+     * instances are restored before the exception reaches the error handling in
+     * VaadinService, which unwraps it and makes the UI current again while it
+     * holds the lock, so that the error handler still sees it.
+     */
+    private static RuntimeException withFailedUI(Exception failure, UI ui)
+            throws IOException {
+        if (ui != null && !(failure instanceof FailedUIRequestException)) {
+            return new FailedUIRequestException(failure, ui);
+        }
+        if (failure instanceof IOException ioException) {
+            throw ioException;
+        }
+        return (RuntimeException) failure;
+    }
+
+    /**
+     * Handles the request for the given UI while holding only the UI lock, used
+     * with {@link VaadinSession#isUILockingEnabled() UI locking}.
+     */
+    private boolean handleRequestWithUILock(VaadinSession session, UI ui,
+            VaadinRequest request, VaadinResponse response) throws IOException {
+        if (isReadAndWriteOutsideSessionLock()) {
+            BufferedReader reader = request.getReader();
+            String requestBody;
+            try {
+                requestBody = reader == null ? null
+                        : getRequestBody(reader,
+                                getMaxRequestBodySize(request));
+            } catch (RequestBodyTooLargeException e) {
+                return rejectOversizedRequest(response, e);
+            }
+            Optional<ResponseWriter> responseWriter;
+            try (SessionLockScope lock = SessionLockScope.lockForUI(session,
+                    ui)) {
+                responseWriter = synchronizedHandleRequest(session, request,
+                        response, requestBody);
+            } catch (IOException | RuntimeException e) {
+                throw withFailedUI(e, ui);
+            }
+            if (responseWriter.isPresent()) {
+                try {
+                    responseWriter.get().writeResponse();
+                } catch (IOException | RuntimeException e) {
+                    throw withFailedUI(e, ui);
+                }
+            }
+            return responseWriter.isPresent();
+        }
+        try (SessionLockScope lock = SessionLockScope.lockForUI(session, ui)) {
+            return synchronizedHandleRequest(session, request, response);
+        } catch (IOException | RuntimeException e) {
+            throw withFailedUI(e, ui);
+        }
+    }
+
+    /**
+     * Releases UI locks the current thread acquired while handling the request
+     * with the session lock, e.g. for a UI created during bootstrap. Must be
+     * called before the session lock is released.
+     */
+    private static void releaseUILocks(VaadinSession session) {
+        if (!session.isUILockingEnabled()) {
+            return;
+        }
+        for (UI ui : session.getUIs()) {
+            UIInternals internals = ui.getInternals();
+            while (internals.hasUILock()) {
+                internals.unlockUI();
+            }
+        }
+    }
+
+    /**
+     * Checks whether the request targets a single UI and can therefore be
+     * handled while holding only the lock of that UI instead of the session
+     * lock, when the session uses {@link VaadinSession#isUILockingEnabled() UI
+     * locking}. The UI is resolved with
+     * {@link VaadinService#findUI(VaadinSession, VaadinRequest)}. If no UI is
+     * found, the request is handled with the session lock.
+     * <p>
+     * Handlers returning {@code true} must only access the state of that UI and
+     * thread-safe session state.
+     *
+     * @return {@code true} if the UI lock is sufficient, {@code false} by
+     *         default
+     */
+    protected boolean canHandleWithUILock() {
+        return false;
     }
 
     /**

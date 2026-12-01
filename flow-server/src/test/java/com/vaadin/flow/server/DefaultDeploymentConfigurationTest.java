@@ -345,6 +345,23 @@ class DefaultDeploymentConfigurationTest {
     }
 
     @Test
+    void uiLocking_disabledByDefault() {
+        DefaultDeploymentConfiguration config = createDeploymentConfig(
+                new Properties());
+
+        assertFalse(config.isUILockingEnabled());
+    }
+
+    @Test
+    void uiLocking_enabledViaInitParameter() {
+        Properties init = new Properties();
+        init.put(InitParameters.SERVLET_PARAMETER_UI_LOCKING, "true");
+        DefaultDeploymentConfiguration config = createDeploymentConfig(init);
+
+        assertTrue(config.isUILockingEnabled());
+    }
+
+    @Test
     void pushMode_unrecognizedValue_fallsBackToDisabled() {
         Properties init = new Properties();
         init.put(InitParameters.SERVLET_PARAMETER_PUSH_MODE, "sometimes");
@@ -370,28 +387,29 @@ class DefaultDeploymentConfigurationTest {
     }
 
     @Test
-    void cspMode_defaultsToOff() {
+    void contentSecurityPolicyMode_defaultsToOff() {
         DefaultDeploymentConfiguration config = createDeploymentConfig(
                 new Properties());
 
-        assertEquals(CspMode.OFF, config.getCspMode());
+        assertEquals(ContentSecurityPolicyMode.OFF,
+                config.getContentSecurityPolicyMode());
     }
 
     @ParameterizedTest
     @CsvSource({ "off, OFF", "warn, WARN", "strict, STRICT", "Strict, STRICT" })
-    void cspMode_configurableViaPropertyParameter(String value,
-            CspMode expected) {
+    void contentSecurityPolicyMode_configurableViaPropertyParameter(
+            String value, ContentSecurityPolicyMode expected) {
         Properties init = new Properties();
-        init.put(InitParameters.CSP, value);
+        init.put(InitParameters.CONTENT_SECURITY_POLICY, value);
         DefaultDeploymentConfiguration config = createDeploymentConfig(init);
 
-        assertEquals(expected, config.getCspMode());
+        assertEquals(expected, config.getContentSecurityPolicyMode());
     }
 
     @Test
-    void cspMode_unrecognizedValue_throws() {
+    void contentSecurityPolicyMode_unrecognizedValue_throws() {
         Properties init = new Properties();
-        init.put(InitParameters.CSP, "stirct");
+        init.put(InitParameters.CONTENT_SECURITY_POLICY, "stirct");
 
         IllegalArgumentException exception = assertThrows(
                 IllegalArgumentException.class,

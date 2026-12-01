@@ -25,7 +25,7 @@ import java.util.stream.Collectors;
 
 import com.vaadin.flow.server.AbstractConfiguration;
 import com.vaadin.flow.server.Constants;
-import com.vaadin.flow.server.CspMode;
+import com.vaadin.flow.server.ContentSecurityPolicyMode;
 import com.vaadin.flow.server.DefaultDeploymentConfiguration;
 import com.vaadin.flow.server.InitParameters;
 import com.vaadin.flow.server.SessionLockCheckStrategy;
@@ -410,16 +410,17 @@ public interface DeploymentConfiguration
      * whether the application is meant to run under a strict, nonce-based
      * policy.
      * <p>
-     * The mode can be configured with the {@link InitParameters#CSP}
-     * configuration parameter. By default, it returns {@link CspMode#OFF}.
+     * The mode can be configured with the
+     * {@link InitParameters#CONTENT_SECURITY_POLICY} configuration parameter.
+     * By default, it returns {@link ContentSecurityPolicyMode#OFF}.
      * <p>
-     * See {@link CspMode} for what each mode does.
+     * See {@link ContentSecurityPolicyMode} for what each mode does.
      *
      * @return the Content Security Policy mode, never null
      * @since 25.4
      */
-    default CspMode getCspMode() {
-        return CspMode.OFF;
+    default ContentSecurityPolicyMode getContentSecurityPolicyMode() {
+        return ContentSecurityPolicyMode.OFF;
     }
 
     /**
@@ -431,6 +432,28 @@ public interface DeploymentConfiguration
      */
     default boolean isReactEnabled() {
         return getBooleanProperty(InitParameters.REACT_ENABLE, true);
+    }
+
+    /**
+     * Checks whether UI state is protected by a lock per UI instead of the
+     * session lock.
+     * <p>
+     * When enabled, request handling and {@code UI.access} for a UI only lock
+     * that UI and never block on the session lock, so UIs of the same session
+     * are updated in parallel. Session state such as attributes stays
+     * accessible while holding a UI lock but is no longer protected against
+     * concurrent access from other UIs of the same session.
+     * <p>
+     * The setting is configured with
+     * {@link InitParameters#SERVLET_PARAMETER_UI_LOCKING}. By default, it
+     * returns {@code false}.
+     *
+     * @return {@code true} if UI locking is enabled, {@code false} if the
+     *         session lock is used
+     */
+    default boolean isUILockingEnabled() {
+        return getBooleanProperty(InitParameters.SERVLET_PARAMETER_UI_LOCKING,
+                false);
     }
 
     /**

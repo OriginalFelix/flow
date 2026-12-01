@@ -30,6 +30,7 @@ import com.vaadin.flow.component.UI;
 import com.vaadin.flow.dom.DisabledUpdateMode;
 import com.vaadin.flow.dom.Element;
 import com.vaadin.flow.internal.StateNode;
+import com.vaadin.flow.internal.StateTree;
 import com.vaadin.flow.internal.UrlUtil;
 import com.vaadin.flow.internal.streams.ActiveTransfer;
 import com.vaadin.flow.server.AbstractStreamResource;
@@ -43,6 +44,7 @@ import com.vaadin.flow.server.UploadException;
 import com.vaadin.flow.server.VaadinRequest;
 import com.vaadin.flow.server.VaadinResponse;
 import com.vaadin.flow.server.VaadinSession;
+import com.vaadin.flow.server.streams.DownloadDisposition;
 import com.vaadin.flow.server.streams.UploadHandler;
 import com.vaadin.flow.shared.Registration;
 
@@ -69,6 +71,16 @@ public class StreamRequestHandler implements RequestHandler {
      * @since 4.0
      */
     public static final String DYN_RES_PREFIX = "VAADIN/dynamic/resource/";
+
+    /**
+     * The request attribute that carries the
+     * {@link com.vaadin.flow.server.streams.DownloadDisposition} of the
+     * resource that is served, for the download event to read.
+     * 
+     * @since 25.4
+     */
+    public static final String DISPOSITION_REQUEST_ATTRIBUTE = DownloadDisposition.class
+            .getName();
 
     private final StreamResourceHandler resourceHandler = new StreamResourceHandler();
     private final StreamReceiverHandler receiverHandler;
@@ -147,7 +159,10 @@ public class StreamRequestHandler implements RequestHandler {
         ActiveTransfer transfer = new ActiveTransfer(pathInfo, owner);
         Registration transferRegistration = null;
 
-        session.lock();
+        DownloadDisposition disposition;
+        // With UI locking, the owner's UI is locked instead of the session
+        Runnable releaseLock = VaadinSession.lockForUI(session,
+                getOwnerUI(node));
         try {
             if (blockInert(elementRequest, node)
                     || blockDisabled(elementRequest, node) || !node.isAttached()
@@ -211,19 +226,31 @@ public class StreamRequestHandler implements RequestHandler {
                 transferRegistration = ui.getInternals()
                         .registerActiveTransfer(transfer);
             }
+            // read while locked, as the owner can change it at any time
+            disposition = elementRequest.getDisposition();
         } finally {
-            session.unlock();
+            releaseLock.run();
+        }
+        VaadinRequest transferRequest = transfer.wrapRequest(request);
+        if (disposition != null) {
+            transferRequest.setAttribute(DISPOSITION_REQUEST_ATTRIBUTE,
+                    disposition);
         }
         try {
             elementRequest.getElementRequestHandler().handleRequest(
-                    transfer.wrapRequest(request),
-                    transfer.wrapResponse(response), session,
+                    transferRequest, transfer.wrapResponse(response), session,
                     elementRequest.getOwner());
         } finally {
             if (transferRegistration != null) {
                 transferRegistration.remove();
             }
         }
+    }
+
+    private static UI getOwnerUI(StateNode node) {
+        return node != null && node.getOwner() instanceof StateTree tree
+                ? tree.getUI()
+                : null;
     }
 
     private static boolean blockDisabled(
